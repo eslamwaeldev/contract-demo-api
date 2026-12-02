@@ -1,0 +1,116 @@
+# Demo only: prepares (or resets) the scenario branches for a live demo.
+# Run it from the Actions tab before the meeting, and again to reset afterwards.
+name: Demo setup (prepare or reset scenario branches)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reset_dev:
+        description: "First reset dev to the demo baseline (use after merging a demo PR)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure git
+        run: |
+          git config user.name "contract-demo-bot"
+          git config user.email "contract-demo-bot@users.noreply.github.com"
+
+      - name: Reset dev to the baseline (optional)
+        if: inputs.reset_dev
+        run: |
+          git fetch --tags --force
+          if git rev-parse -q --verify refs/tags/demo-baseline >/dev/null; then
+            git reset --hard demo-baseline
+            git push --force origin HEAD:dev
+          else
+            echo "::warning::No demo-baseline tag yet, nothing to reset."
+          fi
+
+      - name: Generate openapi.json on dev and tag the baseline
+        run: |
+          python scripts/export_openapi.py
+          if [ -z "$(git ls-files openapi.json)" ] || ! git diff --quiet -- openapi.json; then
+            git add openapi.json
+            git commit -m "chore: generate openapi.json"
+            git push origin HEAD:dev
+          fi
+          git tag -f demo-baseline
+          git push -f origin refs/tags/demo-baseline
+
+      - name: Close open demo PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh pr list --state open --json number,headRefName \
+                       --jq '.[] | select(.headRefName | startswith("demo/")) | .number'); do
+            gh pr close "$n" --comment "Closed by demo reset."
+          done
+
+      - name: Close open contract issues in the frontend repo
+        if: vars.FRONTEND_REPO != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          FRONTEND_REPO: ${{ vars.FRONTEND_REPO }}
+        run: |
+          for n in $(gh issue list -R "$FRONTEND_REPO" --label api-contract --state open \
+                       --json number --jq '.[].number'); do
+            gh issue close "$n" -R "$FRONTEND_REPO" --reason "not planned" --comment "Closed by demo reset."
+          done
+
+      - name: Build the scenario branches from dev
+        run: |
+          base=$(git rev-parse HEAD)
+          for dir in demo/scenarios/*/; do
+            name=$(basename "$dir")
+            git checkout -q -B "demo/$name" "$base"
+            cp "$dir/main.py" app/main.py
+            # stale-spec deliberately skips regenerating openapi.json
+            if [ "$name" != "stale-spec" ]; then
+              python scripts/export_openapi.py
+            fi
+            git add app/main.py openapi.json
+            git commit -q -m "demo: $name"
+            git push -f -q origin "demo/$name"
+            echo "Prepared demo/$name"
+          done
+          git checkout -q dev
+
+      - name: Next steps
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "## Demo branches ready"
+            echo
+            echo "Open these PRs yourself (PRs opened by this workflow's token wouldn't trigger the check):"
+            echo
+            echo '```bash'
+            echo "gh pr create -R $REPO --base dev --head demo/docs-only       --title \"Clarify the get-user docs\"           --body \"Demo: docs only\""
+            echo "gh pr create -R $REPO --base dev --head demo/additive        --title \"Add avatar_url to users\"             --body \"Demo: additive\""
+            echo "gh pr create -R $REPO --base dev --head demo/breaking-unused --title \"Drop status from orders\"             --body \"Demo: breaking, frontend unaffected\""
+            echo "gh pr create -R $REPO --base dev --head demo/breaks-frontend --title \"Rename email to email_address\"       --body \"Demo: breaks the frontend\""
+            echo "gh pr create -R $REPO --base dev --head demo/stale-spec      --title \"Add phone to users (forgot to regenerate)\" --body \"Demo: stale openapi.json\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

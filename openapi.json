@@ -138,7 +138,7 @@
     },
     "/users/{user_id}": {
       "get": {
-        "description": "Return one user by id.",
+        "description": "Return one user by id. Responds 404 when the user does not exist.",
         "operationId": "get_user_users__user_id__get",
         "parameters": [
           {

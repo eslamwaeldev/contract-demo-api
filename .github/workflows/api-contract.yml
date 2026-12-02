@@ -165,7 +165,7 @@ jobs:
             const issue = process.env.ISSUE;
             const lines = ['<!-- api-contract -->'];
             if (issue) lines.push(`<!-- api-contract:frontend-issue=${issue} -->`);
-            lines.push('## API contract check (advisory, doesn\'t block merge)', '');
+            lines.push('## API contract check (advisory, This doesn't block the merge but it is not recommended)', '');
             lines.push('✅ This PR no longer changes the API.' +
               (issue ? ` Frontend issue ${process.env.FRONTEND_REPO}#${issue} was closed.` : ''));
             await github.rest.issues.updateComment({

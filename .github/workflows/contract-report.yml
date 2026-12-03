@@ -172,6 +172,7 @@ jobs:
           IMPACT: ${{ steps.impact.outputs.impact }}
           REASON: ${{ steps.impact.outputs.reason }}
           FE_SHA: ${{ inputs.frontend_sha }}
+          TSC_HEAD: ${{ inputs.frontend_tsc_head }}
           PREV_ISSUE: ${{ steps.prev.outputs.issue }}
         with:
           github-token: ${{ secrets.CONTRACT_BOT_TOKEN }}
@@ -188,6 +189,14 @@ jobs:
             const fence = '```';
             const details = (title, text) =>
               `<details><summary>${title}</summary>\n\n${fence}\n${text}\n${fence}\n</details>`;
+            // Type-check result: green check when it passed, the errors when it failed,
+            // nothing when it didn't run (the impact banner already says why).
+            const tscHead = process.env.TSC_HEAD;
+            const typeCheck = tscHead === '0'
+              ? '✅ **No frontend errors.** Frontend `dev` type-checks against this PR\'s API.'
+              : tscHead
+                ? details('Frontend type errors', read('tsc_head.txt'))
+                : '';
 
             const [owner, repo] = process.env.FRONTEND_REPO.split('/');
             const pr = context.payload.pull_request;
@@ -208,7 +217,7 @@ jobs:
               `**Impact:** ${impactText}`,
               `**Checked against:** frontend \`dev\` @ \`${(process.env.FE_SHA || 'n/a').slice(0, 7)}\``,
               '',
-              details('Frontend type errors', read('tsc_head.txt')),
+              ...(typeCheck ? [typeCheck, ''] : []),
               details('Breaking changes (oasdiff)', read('breaking.txt')),
               details('Full API changelog', read('changelog.txt')),
               '',
@@ -256,6 +265,7 @@ jobs:
           IMPACT: ${{ steps.impact.outputs.impact }}
           REASON: ${{ steps.impact.outputs.reason }}
           FE_SHA: ${{ inputs.frontend_sha }}
+          TSC_HEAD: ${{ inputs.frontend_tsc_head }}
           DRIFT: ${{ inputs.drift }}
           BASE_SOURCE: ${{ inputs.base_source }}
           ISSUE: ${{ steps.issue.outputs.number }}
@@ -275,6 +285,14 @@ jobs:
             const fence = '```';
             const details = (title, text) =>
               `<details><summary>${title}</summary>\n\n${fence}\n${text}\n${fence}\n</details>`;
+            // Type-check result: green check when it passed, the errors when it failed,
+            // nothing when it didn't run (the impact banner already says why).
+            const tscHead = process.env.TSC_HEAD;
+            const typeCheck = tscHead === '0'
+              ? '✅ **No frontend errors.** Frontend `dev` type-checks against this PR\'s API.'
+              : tscHead
+                ? details('Frontend type errors', read('tsc_head.txt'))
+                : '';
             // GitHub alert banner: > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]
             const banner = (kind, text) =>
               [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
@@ -300,7 +318,7 @@ jobs:
               lines.push(banner('WARNING', '**`openapi.json` is out of date with the code.** Run `python scripts/export_openapi.py` and commit it. The impact below is computed from the code.'), '');
             }
             lines.push(banner(kind, `${impactText}\n\n${issueLine}`), '');
-            lines.push(details('Frontend type errors', read('tsc_head.txt')));
+            if (typeCheck) lines.push(typeCheck, '');
             lines.push(details('Breaking changes, oasdiff', read('breaking.txt')));
             lines.push(details('Full API changelog', read('changelog.txt')));
             lines.push('', `<sub>Checked against frontend dev @ ${(process.env.FE_SHA || 'n/a').slice(0, 7)} · base spec from ${process.env.BASE_SOURCE} · [workflow run](${run})</sub>`);

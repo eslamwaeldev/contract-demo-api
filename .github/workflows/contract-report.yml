@@ -134,13 +134,24 @@ jobs:
         with:
           github-token: ${{ secrets.CONTRACT_BOT_TOKEN }}
           script: |
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
+            // Replace the status banner between the status markers (older issues: the one-line status).
+            const setStatus = (body, statusBanner) => {
+              const block = `<!-- status:start -->\n\n${statusBanner}\n\n<!-- status:end -->`;
+              const re = /<!-- status:start -->[\s\S]*?<!-- status:end -->/;
+              if (re.test(body)) return body.replace(re, () => block);
+              if (/<!-- status -->.*$/m.test(body)) return body.replace(/<!-- status -->.*$/m, () => block);
+              return `${block}\n\n${body}`;
+            };
             const [owner, repo] = process.env.FRONTEND_REPO.split('/');
             const issue_number = Number(process.env.ISSUE);
-            await github.rest.issues.createComment({
-              owner, repo, issue_number,
-              body: `The backend PR no longer changes the API: ${context.payload.pull_request.html_url}. Closing.`,
+            const status = banner('TIP', `**No longer needed.** The backend PR no longer changes the API: ${context.payload.pull_request.html_url}`);
+            const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+            await github.rest.issues.createComment({ owner, repo, issue_number, body: status });
+            await github.rest.issues.update({
+              owner, repo, issue_number, body: setStatus(issue.body || '', status), state: 'closed', state_reason: 'not_planned',
             });
-            await github.rest.issues.update({ owner, repo, issue_number, state: 'closed', state_reason: 'not_planned' });
 
       - name: Rewrite the PR comment (API change removed)
         if: inputs.api_changed != 'true' && steps.prev.outputs.comment_id != ''
@@ -197,36 +208,46 @@ jobs:
               : tscHead
                 ? details('Frontend type errors', read('tsc_head.txt'))
                 : '';
+            // GitHub alert banner: > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
 
             const [owner, repo] = process.env.FRONTEND_REPO.split('/');
             const pr = context.payload.pull_request;
             const backend = `${context.repo.owner}/${context.repo.repo}`;
             const marker = `<!-- api-contract:backend-pr=${backend}#${pr.number} -->`;
             const impact = process.env.IMPACT;
-            const impactText = {
-              'breaks-frontend': '❌ **Breaks the frontend:** frontend `dev` no longer type-checks against this change.',
-              'breaking': '⚠️ **Breaking API change**, but the frontend still compiles against it.',
-              'additive': '✅ **Additive change:** nothing breaks; sync the contract to use the new parts.',
-              'unknown': `❔ **Couldn't check:** ${process.env.REASON}`,
+            const [kind, impactText] = {
+              'breaks-frontend': ['CAUTION', '**Breaks the frontend.** Frontend `dev` no longer type-checks against this backend change. The errors are listed below.'],
+              'breaking': ['WARNING', '**Breaking API change.** The frontend still compiles against it, so it only needs a contract sync. Other clients of this API may still be affected.'],
+              'additive': ['TIP', '**Additive change.** Nothing breaks. Sync the contract when you want to use the new parts.'],
+              'unknown': ['IMPORTANT', `**Couldn't check the frontend.** Reason: ${process.env.REASON}. Review the changes below by hand.`],
             }[impact];
+            const nextSteps = {
+              'breaks-frontend': ['Wait for the backend PR to merge', 'Run `npm run sync:contract`', 'Fix the type errors listed above', 'Open a PR that closes this issue'],
+              'breaking': ['Wait for the backend PR to merge', 'Run `npm run sync:contract`', 'Check any untyped calls that use the changed fields', 'Open a PR that closes this issue'],
+              'additive': ['When you need the new fields, run `npm run sync:contract`', 'Open a PR that closes this issue'],
+              'unknown': ['Check the changes below against the frontend by hand', 'Once the backend PR merges, run `npm run sync:contract`', 'Open a PR that closes this issue'],
+            }[impact];
+            const status = banner('NOTE', '**Backend PR still open.** Nothing to do until it merges. This issue updates itself when it does.');
+            const sha = (process.env.FE_SHA || 'n/a').slice(0, 7);
 
             const body = [
               marker,
-              '<!-- status -->**Status:** backend PR open, nothing to do until it merges.',
-              `**Backend PR:** ${backend}#${pr.number}`,
-              `**Impact:** ${impactText}`,
-              `**Checked against:** frontend \`dev\` @ \`${(process.env.FE_SHA || 'n/a').slice(0, 7)}\``,
+              '<!-- status:start -->', '', status, '', '<!-- status:end -->',
+              '',
+              banner(kind, impactText),
+              '',
+              `**Backend PR:** ${backend}#${pr.number} · **Checked against:** frontend \`dev\` @ \`${sha}\``,
               '',
               ...(typeCheck ? [typeCheck, ''] : []),
-              details('Breaking changes (oasdiff)', read('breaking.txt')),
+              details('Breaking changes, oasdiff', read('breaking.txt')),
               details('Full API changelog', read('changelog.txt')),
               '',
-              '### How to sync',
-              '- [ ] After the backend PR merges: `npm run sync:contract`',
-              '- [ ] Fix any type errors',
-              '- [ ] Open a PR that closes this issue',
+              '### Next steps',
+              ...nextSteps.map((step) => `- [ ] ${step}`),
             ].join('\n');
-            const title = `API contract change: ${pr.title}`.slice(0, 200) + ` (backend#${pr.number})`;
+            const title = `API contract change from backend#${pr.number}: ${pr.title}`.slice(0, 250);
 
             // Find the issue: number from our PR comment first, else list by label + marker.
             let existing = null;

@@ -73,6 +73,16 @@ jobs:
         with:
           github-token: ${{ secrets.CONTRACT_BOT_TOKEN }}
           script: |
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
+            // Replace the status banner between the status markers (older issues: the one-line status).
+            const setStatus = (body, statusBanner) => {
+              const block = `<!-- status:start -->\n\n${statusBanner}\n\n<!-- status:end -->`;
+              const re = /<!-- status:start -->[\s\S]*?<!-- status:end -->/;
+              if (re.test(body)) return body.replace(re, () => block);
+              if (/<!-- status -->.*$/m.test(body)) return body.replace(/<!-- status -->.*$/m, () => block);
+              return `${block}\n\n${body}`;
+            };
             const [owner, repo] = process.env.FRONTEND_REPO.split('/');
             const issue_number = Number(process.env.ISSUE);
             const pr = context.payload.pull_request;
@@ -83,17 +93,18 @@ jobs:
 
             if (pr.merged) {
               names.push('backend:merged');
-              if (process.env.STALE === 'true') names.push('contract-stale');
-              const status = process.env.STALE === 'true'
-                ? `**Status:** backend PR merged at \`${sha}\`, but its committed openapi.json is stale. Wait for a regenerated contract before syncing.`
-                : `**Status:** backend PR merged at \`${sha}\`. **Action required:** sync the contract.`;
-              const body = (issue.body || '').replace(/<!-- status -->.*$/m, `<!-- status -->${status}`);
-              await github.rest.issues.update({ owner, repo, issue_number, body, labels: names, state: 'open' });
-              await github.rest.issues.createComment({ owner, repo, issue_number, body: `Backend PR merged at \`${sha}\`. ${process.env.STALE === 'true' ? 'Contract file is stale: `contract-stale`.' : 'Action required now.'}` });
+              const stale = process.env.STALE === 'true';
+              if (stale) names.push('contract-stale');
+              const status = stale
+                ? banner('WARNING', `**Backend PR merged at \`${sha}\`, but its committed openapi.json is stale.** Wait for a regenerated contract on backend \`dev\` before syncing.`)
+                : banner('IMPORTANT', `**Backend PR merged at \`${sha}\`.** Action required: run \`npm run sync:contract\` and work through the next steps below.`);
+              await github.rest.issues.update({ owner, repo, issue_number, body: setStatus(issue.body || '', status), labels: names, state: 'open' });
+              await github.rest.issues.createComment({ owner, repo, issue_number, body: status });
             } else {
               names.push('backend:abandoned');
-              const body = (issue.body || '').replace(/<!-- status -->.*$/m, '<!-- status -->**Status:** backend PR closed without merging. Nothing to do.');
-              await github.rest.issues.update({ owner, repo, issue_number, body, labels: names, state: 'closed', state_reason: 'not_planned' });
+              const status = banner('NOTE', '**Backend PR closed without merging.** Nothing to do.');
+              await github.rest.issues.update({ owner, repo, issue_number, body: setStatus(issue.body || '', status), labels: names, state: 'closed', state_reason: 'not_planned' });
+              await github.rest.issues.createComment({ owner, repo, issue_number, body: status });
             }
 
       - name: Update the PR comment

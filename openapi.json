@@ -44,8 +44,8 @@
       },
       "UserOut": {
         "properties": {
-          "email": {
-            "title": "Email",
+          "email_address": {
+            "title": "Email Address",
             "type": "string"
           },
           "id": {
@@ -60,7 +60,7 @@
         "required": [
           "id",
           "name",
-          "email"
+          "email_address"
         ],
         "title": "UserOut",
         "type": "object"

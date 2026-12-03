@@ -1,0 +1,57 @@
+# Check 2: is the change breaking at the API level?
+# Runs oasdiff "breaking" and "changelog" on the specs from contract-detect.
+# Called by api-contract.yml. Uploads artifact "contract-oasdiff" (breaking.txt, changelog.txt).
+name: "Contract: breaking-change analysis"
+
+on:
+  workflow_call:
+    inputs:
+      oasdiff-image:
+        type: string
+        default: "tufin/oasdiff:latest"
+    outputs:
+      breaking:
+        description: "'true' if oasdiff reports ERR-level breaking changes"
+        value: ${{ jobs.breaking.outputs.breaking }}
+
+jobs:
+  breaking:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      breaking: ${{ steps.oasdiff.outputs.breaking }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: contract-specs
+          path: ${{ runner.temp }}/contract
+
+      - name: Breaking changes and changelog (oasdiff)
+        id: oasdiff
+        env:
+          OASDIFF_IMAGE: ${{ inputs.oasdiff-image }}
+        run: |
+          C="$RUNNER_TEMP/contract"
+          set +e
+          docker run --rm -v "$C:/c" "$OASDIFF_IMAGE" breaking /c/base.json /c/head.json \
+            --fail-on ERR --format text > "$C/breaking.txt" 2>&1
+          code=$?
+          docker run --rm -v "$C:/c" "$OASDIFF_IMAGE" changelog /c/base.json /c/head.json \
+            --format text > "$C/changelog.txt" 2>&1
+          set -e
+          cat "$C/breaking.txt"
+          if [ "$code" = "0" ]; then
+            echo "breaking=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "breaking=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: contract-oasdiff
+          path: |
+            ${{ runner.temp }}/contract/breaking.txt
+            ${{ runner.temp }}/contract/changelog.txt
+          retention-days: 3
+          overwrite: true

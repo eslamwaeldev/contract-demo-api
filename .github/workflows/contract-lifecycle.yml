@@ -1,0 +1,121 @@
+# Lifecycle: when a backend PR closes, follow up on its frontend issue and PR comment.
+#   merged   -> issue gets backend:merged (+ contract-stale if openapi.json is stale on the merge commit)
+#   unmerged -> issue gets backend:abandoned and is closed
+# Called by api-contract.yml on pull_request: closed.
+name: "Contract: lifecycle"
+
+on:
+  workflow_call:
+    inputs:
+      frontend-repo:
+        type: string
+        required: true
+      python-version:
+        type: string
+        default: "3.12"
+    secrets:
+      CONTRACT_BOT_TOKEN:
+        description: "Token with Issues read & write on the frontend repo"
+        required: false
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    env:
+      FRONTEND_REPO: ${{ inputs.frontend-repo }}
+    steps:
+      - name: Find the contract comment
+        id: prev
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: context.payload.pull_request.number, per_page: 100,
+            });
+            const c = comments.find((c) => (c.body || '').includes('<!-- api-contract -->'));
+            const m = c && c.body.match(/<!-- api-contract:frontend-issue=(\d+) -->/);
+            core.setOutput('comment_id', c ? String(c.id) : '');
+            core.setOutput('issue', m ? m[1] : '');
+
+      - uses: actions/checkout@v6
+        if: steps.prev.outputs.issue != '' && github.event.pull_request.merged
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+
+      - uses: actions/setup-python@v6
+        if: steps.prev.outputs.issue != '' && github.event.pull_request.merged
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+
+      - name: Is the committed openapi.json stale on dev?
+        id: stale
+        if: steps.prev.outputs.issue != '' && github.event.pull_request.merged
+        run: |
+          pip install -r requirements.txt
+          if python scripts/export_openapi.py --check; then
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update the frontend issue
+        if: steps.prev.outputs.issue != ''
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          ISSUE: ${{ steps.prev.outputs.issue }}
+          STALE: ${{ steps.stale.outputs.stale }}
+        with:
+          github-token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          script: |
+            const [owner, repo] = process.env.FRONTEND_REPO.split('/');
+            const issue_number = Number(process.env.ISSUE);
+            const pr = context.payload.pull_request;
+            const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+            const names = issue.labels.map((l) => (typeof l === 'string' ? l : l.name))
+              .filter((n) => !n.startsWith('backend:'));
+            const sha = (pr.merge_commit_sha || '').slice(0, 7);
+
+            if (pr.merged) {
+              names.push('backend:merged');
+              if (process.env.STALE === 'true') names.push('contract-stale');
+              const status = process.env.STALE === 'true'
+                ? `**Status:** backend PR merged at \`${sha}\`, but its committed openapi.json is stale. Wait for a regenerated contract before syncing.`
+                : `**Status:** backend PR merged at \`${sha}\`. **Action required:** sync the contract.`;
+              const body = (issue.body || '').replace(/<!-- status -->.*$/m, `<!-- status -->${status}`);
+              await github.rest.issues.update({ owner, repo, issue_number, body, labels: names, state: 'open' });
+              await github.rest.issues.createComment({ owner, repo, issue_number, body: `Backend PR merged at \`${sha}\`. ${process.env.STALE === 'true' ? 'Contract file is stale: `contract-stale`.' : 'Action required now.'}` });
+            } else {
+              names.push('backend:abandoned');
+              const body = (issue.body || '').replace(/<!-- status -->.*$/m, '<!-- status -->**Status:** backend PR closed without merging. Nothing to do.');
+              await github.rest.issues.update({ owner, repo, issue_number, body, labels: names, state: 'closed', state_reason: 'not_planned' });
+            }
+
+      - name: Update the PR comment
+        if: steps.prev.outputs.comment_id != ''
+        uses: actions/github-script@v8
+        env:
+          COMMENT_ID: ${{ steps.prev.outputs.comment_id }}
+          ISSUE: ${{ steps.prev.outputs.issue }}
+          STALE: ${{ steps.stale.outputs.stale }}
+        with:
+          script: |
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
+            const pr = context.payload.pull_request;
+            const ref = `${process.env.FRONTEND_REPO}#${process.env.ISSUE}`;
+            const note = !pr.merged
+              ? banner('NOTE', `**Closed without merging.** Frontend issue ${ref} was closed.`)
+              : process.env.STALE === 'true'
+                ? banner('WARNING', `**Merged, but the committed openapi.json is stale.** Frontend issue ${ref} is marked \`backend:merged\` and \`contract-stale\`. Regenerate and commit the contract on dev.`)
+                : banner('NOTE', `**Merged.** Frontend issue ${ref} is now marked \`backend:merged\` and needs action.`);
+            const { data: c } = await github.rest.issues.getComment({ ...context.repo, comment_id: Number(process.env.COMMENT_ID) });
+            const base = (c.body || '').split('<!-- lifecycle -->')[0];
+            await github.rest.issues.updateComment({
+              ...context.repo, comment_id: c.id, body: `${base}<!-- lifecycle -->\n\n${note}`,
+            });

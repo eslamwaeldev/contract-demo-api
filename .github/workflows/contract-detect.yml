@@ -1,0 +1,110 @@
+# Check 1: did the API contract really change?
+# Exports the spec from the PR's code and from dev's code, compares them with
+# docs-only elements ignored, and checks whether the committed openapi.json is stale.
+# Called by api-contract.yml. Uploads artifact "contract-specs" (base.json, head.json).
+name: "Contract: detect API change"
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.12"
+      oasdiff-image:
+        type: string
+        default: "tufin/oasdiff:latest"
+    outputs:
+      api_changed:
+        description: "'true' if the contract changed beyond docs-only edits"
+        value: ${{ jobs.detect.outputs.api_changed }}
+      drift:
+        description: "'true' if the committed openapi.json is out of date with the code"
+        value: ${{ jobs.detect.outputs.drift }}
+      base_source:
+        description: "Where the base spec came from: code, committed or none"
+        value: ${{ jobs.detect.outputs.base_source }}
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      api_changed: ${{ steps.diff.outputs.api_changed }}
+      drift: ${{ steps.drift.outputs.drift }}
+      base_source: ${{ steps.base.outputs.base_source }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Export the spec from the PR's code
+        run: python scripts/export_openapi.py --out "$RUNNER_TEMP/contract/head.json"
+
+      - name: Export the spec from dev's code (base)
+        id: base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          C="$RUNNER_TEMP/contract"
+          git worktree add --detach "$C/base-src" "origin/$BASE_REF"
+          if python scripts/export_openapi.py --root "$C/base-src" --out "$C/base.json"; then
+            echo "base_source=code" >> "$GITHUB_OUTPUT"
+          elif git cat-file -e "origin/$BASE_REF:openapi.json" 2>/dev/null; then
+            git show "origin/$BASE_REF:openapi.json" > "$C/base.json"
+            echo "base_source=committed" >> "$GITHUB_OUTPUT"
+          else
+            cp "$C/head.json" "$C/base.json"
+            echo "base_source=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Drift check (is the committed openapi.json up to date?)
+        id: drift
+        run: |
+          if python scripts/export_openapi.py --check; then
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Did the API contract change? (docs-only edits ignored)
+        id: diff
+        env:
+          OASDIFF_IMAGE: ${{ inputs.oasdiff-image }}
+        run: |
+          C="$RUNNER_TEMP/contract"
+          if cmp -s "$C/base.json" "$C/head.json"; then
+            echo "Specs are identical."
+            echo "api_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          docker run --rm -v "$C:/c" "$OASDIFF_IMAGE" diff /c/base.json /c/head.json \
+            --exclude-elements description,examples,summary,title,extensions \
+            --fail-on-diff --format text > "$C/diff.txt" 2>&1
+          code=$?
+          set -e
+          cat "$C/diff.txt"
+          if [ "$code" = "0" ]; then
+            echo "Only docs-level changes."
+            echo "api_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "api_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: contract-specs
+          path: |
+            ${{ runner.temp }}/contract/base.json
+            ${{ runner.temp }}/contract/head.json
+          retention-days: 3
+          overwrite: true

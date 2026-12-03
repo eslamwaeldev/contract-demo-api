@@ -1,0 +1,140 @@
+# Check 3: does the frontend still compile against this PR's API?
+# Checks out frontend dev, drops in the PR's spec, runs gen:api + typecheck.
+# If that fails, re-runs against dev's spec to tell "this PR breaks it" from "dev was already red".
+# Called by api-contract.yml. Uploads artifact "contract-frontend" (tsc and install logs).
+name: "Contract: frontend compatibility"
+
+on:
+  workflow_call:
+    inputs:
+      frontend-repo:
+        description: "<owner>/<name> of the frontend repo"
+        type: string
+        required: true
+      frontend-branch:
+        type: string
+        default: "dev"
+    secrets:
+      CONTRACT_BOT_TOKEN:
+        description: "Token with Contents read on the frontend repo"
+        required: false
+    outputs:
+      ready:
+        description: "'true' if the frontend could be checked out and is onboarded"
+        value: ${{ jobs.frontend.outputs.ready }}
+      reason:
+        description: "Why the frontend couldn't be checked, if ready is not 'true'"
+        value: ${{ jobs.frontend.outputs.reason }}
+      sha:
+        description: "Frontend commit that was checked"
+        value: ${{ jobs.frontend.outputs.sha }}
+      install_code:
+        value: ${{ jobs.frontend.outputs.install_code }}
+      tsc_head:
+        description: "Exit code of gen:api + typecheck against the PR's spec"
+        value: ${{ jobs.frontend.outputs.tsc_head }}
+      tsc_base:
+        description: "Exit code of gen:api + typecheck against dev's spec (only run if tsc_head failed)"
+        value: ${{ jobs.frontend.outputs.tsc_base }}
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.onboard.outputs.ready }}
+      reason: ${{ steps.onboard.outputs.reason }}
+      sha: ${{ steps.onboard.outputs.sha }}
+      install_code: ${{ steps.install.outputs.code }}
+      tsc_head: ${{ steps.tsc.outputs.head }}
+      tsc_base: ${{ steps.tsc.outputs.base }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: contract-specs
+          path: ${{ runner.temp }}/contract
+
+      - name: Check out frontend
+        id: fe_checkout
+        continue-on-error: true
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.frontend-repo }}
+          ref: ${{ inputs.frontend-branch }}
+          token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          path: .frontend
+          persist-credentials: false
+
+      - name: Is the frontend onboarded?
+        id: onboard
+        env:
+          CHECKOUT: ${{ steps.fe_checkout.outcome }}
+          FRONTEND_REPO: ${{ inputs.frontend-repo }}
+          FRONTEND_BRANCH: ${{ inputs.frontend-branch }}
+        run: |
+          F=.frontend
+          if [ "$CHECKOUT" != "success" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "reason=could not check out ${FRONTEND_REPO}@${FRONTEND_BRANCH}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "sha=$(git -C "$F" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ -f "$F/package-lock.json" ] && [ -d "$F/contract" ] \
+             && grep -q '"gen:api"' "$F/package.json" && grep -q '"typecheck"' "$F/package.json"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "reason=frontend not yet onboarded: it needs package-lock.json, contract/, gen:api and typecheck" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v6
+        if: steps.onboard.outputs.ready == 'true'
+        with:
+          node-version-file: .frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: .frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        id: install
+        if: steps.onboard.outputs.ready == 'true'
+        working-directory: .frontend
+        run: |
+          set +e
+          npm ci --no-audit --no-fund > "$RUNNER_TEMP/contract/install.txt" 2>&1
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Type-check the frontend against this PR's API
+        id: tsc
+        if: steps.install.outputs.code == '0'
+        working-directory: .frontend
+        run: |
+          C="$RUNNER_TEMP/contract"
+          set +e
+          cp "$C/head.json" contract/openapi.json
+          (npm run --silent gen:api && npm run --silent typecheck) > "$C/tsc_head.txt" 2>&1
+          head_code=$?
+          base_code=0
+          if [ "$head_code" != "0" ]; then
+            # Was frontend dev already red? Re-run against dev's spec to tell.
+            cp "$C/base.json" contract/openapi.json
+            (npm run --silent gen:api && npm run --silent typecheck) > "$C/tsc_base.txt" 2>&1
+            base_code=$?
+          fi
+          echo "head=$head_code" >> "$GITHUB_OUTPUT"
+          echo "base=$base_code" >> "$GITHUB_OUTPUT"
+          cat "$C/tsc_head.txt"
+          exit 0
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: contract-frontend
+          path: |
+            ${{ runner.temp }}/contract/tsc_head.txt
+            ${{ runner.temp }}/contract/tsc_base.txt
+            ${{ runner.temp }}/contract/install.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true

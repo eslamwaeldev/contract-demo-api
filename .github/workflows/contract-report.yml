@@ -1,0 +1,320 @@
+# Reporter: turns the check results into one frontend issue and one PR comment.
+#   API changed     -> classify impact, create/update the frontend issue, write the comment (last)
+#   API not changed -> if an earlier push left a comment/issue, close the issue and rewrite the comment
+# Called by api-contract.yml with the outputs of the three checks. Never blocks a merge
+# unless enforce-drift is 'true' and the committed openapi.json is stale.
+name: "Contract: report"
+
+on:
+  workflow_call:
+    inputs:
+      frontend-repo:
+        type: string
+        required: true
+      api_changed:
+        type: string
+        required: true
+      drift:
+        type: string
+        default: "false"
+      base_source:
+        type: string
+        default: ""
+      enforce-drift:
+        type: string
+        default: "false"
+      breaking:
+        description: "Output of contract-breaking ('true' / 'false'; empty if it didn't run)"
+        type: string
+        default: ""
+      breaking_result:
+        description: "Job result of contract-breaking (success, failure, skipped, ...)"
+        type: string
+        default: ""
+      frontend_result:
+        description: "Job result of contract-frontend"
+        type: string
+        default: ""
+      frontend_ready:
+        type: string
+        default: ""
+      frontend_reason:
+        type: string
+        default: ""
+      frontend_sha:
+        type: string
+        default: ""
+      frontend_install_code:
+        type: string
+        default: ""
+      frontend_tsc_head:
+        type: string
+        default: ""
+      frontend_tsc_base:
+        type: string
+        default: ""
+    secrets:
+      CONTRACT_BOT_TOKEN:
+        description: "Token with Issues read & write on the frontend repo"
+        required: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    env:
+      FRONTEND_REPO: ${{ inputs.frontend-repo }}
+    steps:
+      - name: Collect the check outputs
+        if: inputs.api_changed == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: contract-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/contract
+
+      - name: Classify the impact
+        id: impact
+        if: inputs.api_changed == 'true'
+        env:
+          FE_RESULT: ${{ inputs.frontend_result }}
+          READY: ${{ inputs.frontend_ready }}
+          FE_REASON: ${{ inputs.frontend_reason }}
+          INSTALL_CODE: ${{ inputs.frontend_install_code }}
+          TSC_HEAD: ${{ inputs.frontend_tsc_head }}
+          TSC_BASE: ${{ inputs.frontend_tsc_base }}
+          BREAKING: ${{ inputs.breaking }}
+          BREAKING_RESULT: ${{ inputs.breaking_result }}
+        run: |
+          if [ "$FE_RESULT" != "success" ]; then
+            impact=unknown; reason="the frontend check job didn't complete"
+          elif [ "$READY" != "true" ]; then
+            impact=unknown; reason="$FE_REASON"
+          elif [ "$INSTALL_CODE" != "0" ]; then
+            impact=unknown; reason="frontend dependency install failed"
+          elif [ "$TSC_HEAD" != "0" ] && [ "$TSC_BASE" != "0" ]; then
+            impact=unknown; reason="frontend dev already fails its type-check, so this PR can't be judged"
+          elif [ "$TSC_HEAD" != "0" ]; then
+            impact=breaks-frontend; reason=""
+          elif [ "$BREAKING_RESULT" != "success" ]; then
+            impact=unknown; reason="the breaking-change analysis didn't complete"
+          elif [ "$BREAKING" = "true" ]; then
+            impact=breaking; reason=""
+          else
+            impact=additive; reason=""
+          fi
+          echo "Impact: $impact $reason"
+          echo "impact=$impact" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+
+      - name: Find the earlier contract comment
+        id: prev
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: context.payload.pull_request.number, per_page: 100,
+            });
+            const c = comments.find((c) => (c.body || '').includes('<!-- api-contract -->'));
+            const m = c && c.body.match(/<!-- api-contract:frontend-issue=(\d+) -->/);
+            core.setOutput('comment_id', c ? String(c.id) : '');
+            core.setOutput('issue', m ? m[1] : '');
+
+      # ---------------- API no longer changed: clean up an earlier comment/issue
+      - name: Close the frontend issue (API change removed)
+        if: inputs.api_changed != 'true' && steps.prev.outputs.issue != ''
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          ISSUE: ${{ steps.prev.outputs.issue }}
+        with:
+          github-token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          script: |
+            const [owner, repo] = process.env.FRONTEND_REPO.split('/');
+            const issue_number = Number(process.env.ISSUE);
+            await github.rest.issues.createComment({
+              owner, repo, issue_number,
+              body: `The backend PR no longer changes the API: ${context.payload.pull_request.html_url}. Closing.`,
+            });
+            await github.rest.issues.update({ owner, repo, issue_number, state: 'closed', state_reason: 'not_planned' });
+
+      - name: Rewrite the PR comment (API change removed)
+        if: inputs.api_changed != 'true' && steps.prev.outputs.comment_id != ''
+        uses: actions/github-script@v8
+        env:
+          COMMENT_ID: ${{ steps.prev.outputs.comment_id }}
+          ISSUE: ${{ steps.prev.outputs.issue }}
+        with:
+          script: |
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
+            const issue = process.env.ISSUE;
+            const lines = ['<!-- api-contract -->'];
+            if (issue) lines.push(`<!-- api-contract:frontend-issue=${issue} -->`);
+            lines.push('## API contract check', '');
+            lines.push(banner('TIP', '**This PR no longer changes the API.**' +
+              (issue ? ` Frontend issue ${process.env.FRONTEND_REPO}#${issue} was closed.` : '')));
+            await github.rest.issues.updateComment({
+              ...context.repo, comment_id: Number(process.env.COMMENT_ID), body: lines.join('\n'),
+            });
+
+      # ---------------- API changed: issue first, then the comment that links it
+      - name: Create or update the frontend issue
+        id: issue
+        if: inputs.api_changed == 'true'
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          IMPACT: ${{ steps.impact.outputs.impact }}
+          REASON: ${{ steps.impact.outputs.reason }}
+          FE_SHA: ${{ inputs.frontend_sha }}
+          PREV_ISSUE: ${{ steps.prev.outputs.issue }}
+        with:
+          github-token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const C = `${process.env.RUNNER_TEMP}/contract`;
+            const read = (f, max = 20000) => {
+              try {
+                const t = fs.readFileSync(`${C}/${f}`, 'utf8').trim();
+                if (!t) return '(empty)';
+                return t.length > max ? `${t.slice(0, max)}\n... (truncated)` : t;
+              } catch { return '(not run)'; }
+            };
+            const fence = '```';
+            const details = (title, text) =>
+              `<details><summary>${title}</summary>\n\n${fence}\n${text}\n${fence}\n</details>`;
+
+            const [owner, repo] = process.env.FRONTEND_REPO.split('/');
+            const pr = context.payload.pull_request;
+            const backend = `${context.repo.owner}/${context.repo.repo}`;
+            const marker = `<!-- api-contract:backend-pr=${backend}#${pr.number} -->`;
+            const impact = process.env.IMPACT;
+            const impactText = {
+              'breaks-frontend': '❌ **Breaks the frontend:** frontend `dev` no longer type-checks against this change.',
+              'breaking': '⚠️ **Breaking API change**, but the frontend still compiles against it.',
+              'additive': '✅ **Additive change:** nothing breaks; sync the contract to use the new parts.',
+              'unknown': `❔ **Couldn't check:** ${process.env.REASON}`,
+            }[impact];
+
+            const body = [
+              marker,
+              '<!-- status -->**Status:** backend PR open, nothing to do until it merges.',
+              `**Backend PR:** ${backend}#${pr.number}`,
+              `**Impact:** ${impactText}`,
+              `**Checked against:** frontend \`dev\` @ \`${(process.env.FE_SHA || 'n/a').slice(0, 7)}\``,
+              '',
+              details('Frontend type errors', read('tsc_head.txt')),
+              details('Breaking changes (oasdiff)', read('breaking.txt')),
+              details('Full API changelog', read('changelog.txt')),
+              '',
+              '### How to sync',
+              '- [ ] After the backend PR merges: `npm run sync:contract`',
+              '- [ ] Fix any type errors',
+              '- [ ] Open a PR that closes this issue',
+            ].join('\n');
+            const title = `API contract change: ${pr.title}`.slice(0, 200) + ` (backend#${pr.number})`;
+
+            // Find the issue: number from our PR comment first, else list by label + marker.
+            let existing = null;
+            if (process.env.PREV_ISSUE) {
+              const { data } = await github.rest.issues.get({ owner, repo, issue_number: Number(process.env.PREV_ISSUE) });
+              if ((data.body || '').includes(marker)) existing = data;
+            }
+            if (!existing) {
+              const all = await github.paginate(github.rest.issues.listForRepo, {
+                owner, repo, labels: 'api-contract', state: 'all', per_page: 100,
+              });
+              existing = all.find((i) => !i.pull_request && (i.body || '').includes(marker)) || null;
+            }
+
+            const keep = existing
+              ? existing.labels.map((l) => (typeof l === 'string' ? l : l.name))
+                  .filter((n) => !n.startsWith('api-impact:') && !n.startsWith('backend:') && n !== 'api-contract')
+              : [];
+            const labels = ['api-contract', `api-impact:${impact}`, 'backend:open', ...keep];
+
+            let issue;
+            if (existing) {
+              ({ data: issue } = await github.rest.issues.update({
+                owner, repo, issue_number: existing.number, title, body, labels, state: 'open',
+              }));
+            } else {
+              ({ data: issue } = await github.rest.issues.create({ owner, repo, title, body, labels }));
+            }
+            core.setOutput('number', String(issue.number));
+            core.setOutput('url', issue.html_url);
+
+      - name: Write the PR comment (last)
+        if: inputs.api_changed == 'true'
+        uses: actions/github-script@v8
+        env:
+          IMPACT: ${{ steps.impact.outputs.impact }}
+          REASON: ${{ steps.impact.outputs.reason }}
+          FE_SHA: ${{ inputs.frontend_sha }}
+          DRIFT: ${{ inputs.drift }}
+          BASE_SOURCE: ${{ inputs.base_source }}
+          ISSUE: ${{ steps.issue.outputs.number }}
+          ISSUE_OUTCOME: ${{ steps.issue.outcome }}
+          COMMENT_ID: ${{ steps.prev.outputs.comment_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const C = `${process.env.RUNNER_TEMP}/contract`;
+            const read = (f, max = 15000) => {
+              try {
+                const t = fs.readFileSync(`${C}/${f}`, 'utf8').trim();
+                if (!t) return '(empty)';
+                return t.length > max ? `${t.slice(0, max)}\n... (truncated)` : t;
+              } catch { return '(not run)'; }
+            };
+            const fence = '```';
+            const details = (title, text) =>
+              `<details><summary>${title}</summary>\n\n${fence}\n${text}\n${fence}\n</details>`;
+            // GitHub alert banner: > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
+
+            const impact = process.env.IMPACT;
+            const issue = process.env.ISSUE;
+            const [kind, impactText] = {
+              'breaks-frontend': ['CAUTION', '**Breaks the frontend.** Frontend `dev` no longer type-checks against this change. The errors are listed below.'],
+              'breaking': ['WARNING', '**Breaking API change.** The frontend still compiles against it, but other clients of this API may not.'],
+              'additive': ['TIP', '**Additive change.** Nothing in the frontend breaks.'],
+              'unknown': ['IMPORTANT', `**Couldn't check the frontend.** Reason: ${process.env.REASON}.`],
+            }[impact];
+            const issueLine = issue
+              ? `**Frontend issue:** ${process.env.FRONTEND_REPO}#${issue} · \`api-impact:${impact}\``
+              : `**Frontend issue:** couldn't be created, step outcome ${process.env.ISSUE_OUTCOME}. Check the CONTRACT_BOT_TOKEN secret and the labels in ${process.env.FRONTEND_REPO}.`;
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const lines = ['<!-- api-contract -->'];
+            if (issue) lines.push(`<!-- api-contract:frontend-issue=${issue} -->`);
+            lines.push('## API contract check', '');
+            lines.push(banner('NOTE', 'Advisory check. It reports what this PR\'s API changes mean for the frontend and never blocks the merge.'), '');
+            if (process.env.DRIFT === 'true') {
+              lines.push(banner('WARNING', '**`openapi.json` is out of date with the code.** Run `python scripts/export_openapi.py` and commit it. The impact below is computed from the code.'), '');
+            }
+            lines.push(banner(kind, `${impactText}\n\n${issueLine}`), '');
+            lines.push(details('Frontend type errors', read('tsc_head.txt')));
+            lines.push(details('Breaking changes, oasdiff', read('breaking.txt')));
+            lines.push(details('Full API changelog', read('changelog.txt')));
+            lines.push('', `<sub>Checked against frontend dev @ ${(process.env.FE_SHA || 'n/a').slice(0, 7)} · base spec from ${process.env.BASE_SOURCE} · [workflow run](${run})</sub>`);
+            lines.push('<!-- lifecycle -->');
+            const body = lines.join('\n');
+
+            if (process.env.COMMENT_ID) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: Number(process.env.COMMENT_ID), body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.payload.pull_request.number, body });
+            }
+
+      - name: Enforce the drift check (only when ENFORCE_DRIFT=true)
+        if: inputs.enforce-drift == 'true' && inputs.drift == 'true'
+        run: |
+          echo "::error::openapi.json is out of date with the code (ENFORCE_DRIFT is on)."
+          exit 1

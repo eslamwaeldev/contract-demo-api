@@ -14,7 +14,7 @@ app = FastAPI(title="Contract Demo API", version="1.0.0")
 class UserOut(BaseModel):
     id: int
     name: str
-    email_address: str
+    email: str
 
 
 class Order(BaseModel):
@@ -25,8 +25,8 @@ class Order(BaseModel):
 
 
 USERS = {
-    1: UserOut(id=1, name="Ada Lovelace", email_address="ada@example.com"),
-    2: UserOut(id=2, name="Alan Turing", email_address="alan@example.com"),
+    1: UserOut(id=1, name="Ada Lovelace", email="ada@example.com"),
+    2: UserOut(id=2, name="Alan Turing", email="alan@example.com"),
 }
 
 ORDERS = [

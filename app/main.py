@@ -37,7 +37,7 @@ ORDERS = [
 
 @app.get("/users/{user_id}", response_model=UserOut, summary="Get a user")
 def get_user(user_id: int) -> UserOut:
-    """Return one user by id."""
+    """Return one user by id. Responds 404 when the user does not exist."""
     user = USERS.get(user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")

@@ -15,6 +15,7 @@ class UserOut(BaseModel):
     id: int
     name: str
     email: str
+    phone: str | None = None
 
 
 class Order(BaseModel):

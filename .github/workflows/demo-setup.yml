@@ -1,14 +1,16 @@
 # Demo only: prepares (or resets) the scenario branches for a live demo.
 # Run it from the Actions tab before the meeting, and again to reset afterwards.
+#
+# Every run:
+#   1. restores the baseline app on dev (demo/baseline/main.py -> app/main.py) and regenerates
+#      openapi.json, so merging a demo PR during a rehearsal never breaks the next run.
+#      Only app/main.py and openapi.json are committed; workflow files are never touched.
+#   2. closes open demo PRs and open contract issues in the frontend repo
+#   3. rebuilds the demo/* branches from dev, one per demo/scenarios/<name>/main.py
 name: Demo setup (prepare or reset scenario branches)
 
 on:
-  workflow_dispatch:
-    inputs:
-      reset_dev:
-        description: "First reset dev to the demo baseline (use after merging a demo PR)"
-        type: boolean
-        default: false
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -36,27 +38,18 @@ jobs:
           git config user.name "contract-demo-bot"
           git config user.email "contract-demo-bot@users.noreply.github.com"
 
-      - name: Reset dev to the baseline (optional)
-        if: inputs.reset_dev
+      - name: Restore the baseline app on dev
         run: |
-          git fetch --tags --force
-          if git rev-parse -q --verify refs/tags/demo-baseline >/dev/null; then
-            git reset --hard demo-baseline
-            git push --force origin HEAD:dev
-          else
-            echo "::warning::No demo-baseline tag yet, nothing to reset."
-          fi
-
-      - name: Generate openapi.json on dev and tag the baseline
-        run: |
+          cp demo/baseline/main.py app/main.py
           python scripts/export_openapi.py
-          if [ -z "$(git ls-files openapi.json)" ] || ! git diff --quiet -- openapi.json; then
-            git add openapi.json
-            git commit -m "chore: generate openapi.json"
+          git add app/main.py openapi.json
+          if git diff --cached --quiet; then
+            echo "dev already matches the demo baseline."
+          else
+            git commit -m "demo: restore the baseline app and regenerate openapi.json"
             git push origin HEAD:dev
+            echo "Restored the baseline app on dev."
           fi
-          git tag -f demo-baseline
-          git push -f origin refs/tags/demo-baseline
 
       - name: Close open demo PRs
         env:
@@ -91,6 +84,10 @@ jobs:
               python scripts/export_openapi.py
             fi
             git add app/main.py openapi.json
+            if git diff --cached --quiet; then
+              echo "::warning::demo/$name makes no change against dev, so it was skipped."
+              continue
+            fi
             git commit -q -m "demo: $name"
             git push -f -q origin "demo/$name"
             echo "Prepared demo/$name"
@@ -111,6 +108,6 @@ jobs:
             echo "gh pr create -R $REPO --base dev --head demo/additive        --title \"Add avatar_url to users\"             --body \"Demo: additive\""
             echo "gh pr create -R $REPO --base dev --head demo/breaking-unused --title \"Drop status from orders\"             --body \"Demo: breaking, frontend unaffected\""
             echo "gh pr create -R $REPO --base dev --head demo/breaks-frontend --title \"Rename email to email_address\"       --body \"Demo: breaks the frontend\""
-            echo "gh pr create -R $REPO --base dev --head demo/stale-spec      --title \"Add phone to users (forgot to regenerate)\" --body \"Demo: stale openapi.json\""
+            echo "gh pr create -R $REPO --base dev --head demo/stale-spec      --title \"Add phone to users, forgot to regenerate\" --body \"Demo: stale openapi.json\""
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

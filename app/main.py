@@ -21,7 +21,6 @@ class Order(BaseModel):
     id: int
     user_id: int
     total_cents: int
-    status: str
 
 
 USERS = {
@@ -30,8 +29,8 @@ USERS = {
 }
 
 ORDERS = [
-    Order(id=101, user_id=1, total_cents=4999, status="paid"),
-    Order(id=102, user_id=2, total_cents=1250, status="shipped"),
+    Order(id=101, user_id=1, total_cents=4999),
+    Order(id=102, user_id=2, total_cents=1250),
 ]
 
 
